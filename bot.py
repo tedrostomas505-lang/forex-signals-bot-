@@ -9,19 +9,19 @@ import requests
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 from telegram.request import HTTPXRequest
+
 # ============================================================
-# FOREX CRT SIGNAL BOT
-# Symbols: EUR/USD and GBP/JPY
+# ICT + SUPPORT & RESISTANCE SIGNAL BOT
+# Timeframes: 4H for structure/levels, 15M for entries
+# Pairs: EUR/USD and GBP/JPY
 # Signals only. No automatic trading or order execution.
 #
-# CRT rules:
-# 1) Previous completed UTC 4H candle = CRT range (High/Low).
-# 2) During the current 4H block, price must sweep one side and
-#    close back inside the previous 4H range on a completed 15m bar.
-# 3) A 15m CHoCH in the reversal direction is mandatory.
-# 4) A 15m Order Block OR Fair Value Gap is required.
-# 5) Price must retest that zone; a later 15m confirmation candle
-#    must close in the trade direction before a signal is sent.
+# Setup:
+# 1) Find confirmed 4H swing Support/Resistance.
+# 2) On 15M, require a liquidity sweep near that 4H level.
+# 3) Require a 15M CHoCH/MSS after the sweep.
+# 4) Require a valid 15M Order Block OR Fair Value Gap.
+# 5) Wait for a later retest and a separate closed confirmation bar.
 # ============================================================
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -43,6 +43,14 @@ TRADING_END_HOUR = 23
 DAILY_REPORT_HOUR = 23
 DAILY_REPORT_MINUTE = 30
 
+# Strategy tuning defaults. These are rule parameters, not guarantees.
+SR_LOOKBACK_4H = 80
+SWING_SIDE_BARS = 2
+SR_TOLERANCE_PERCENT = 0.15
+LIQUIDITY_LOOKBACK_15M = 20
+CHOCH_LOOKBACK_15M = 5
+SL_BUFFER_PERCENT = 0.01
+
 DATA_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{}"
 NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 TRADES_FILE = "trades.json"
@@ -51,7 +59,7 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("forex_crt_bot")
+logger = logging.getLogger("forex_ict_bot")
 
 CHAT_IDS = set()
 LAST_SIGNALS = {}
@@ -136,73 +144,108 @@ def build_4h_candles(candles_15m):
             "close": group[-1]["close"],
         })
     return output
-def find_support_resistance(candles_4h, direction, zone):
-    """Find a confirmed 4H swing support or resistance near the entry zone."""
-    history = candles_4h[-52:]
-    if len(history) < 7:
+
+
+# ------------------------- ICT + S/R HELPERS -----------------
+
+def find_4h_support_resistance(candles_4h, direction):
+    """Find the nearest confirmed 4H swing low/high to current price."""
+    history = candles_4h[-SR_LOOKBACK_4H:]
+    if len(history) < SWING_SIDE_BARS * 2 + 3:
         return None
 
     levels = []
+    last_price = history[-1]["close"]
 
-    # Only use confirmed swing points with two candles on each side.
-    for i in range(2, len(history) - 2):
+    for i in range(SWING_SIDE_BARS, len(history) - SWING_SIDE_BARS):
         candle = history[i]
-        before = history[i - 2:i]
-        after = history[i + 1:i + 3]
+        before = history[i - SWING_SIDE_BARS:i]
+        after = history[i + 1:i + SWING_SIDE_BARS + 1]
 
         if direction == "BUY":
             if all(candle["low"] <= x["low"] for x in before + after):
-                levels.append(candle["low"])
+                if candle["low"] <= last_price:
+                    levels.append(candle["low"])
         else:
             if all(candle["high"] >= x["high"] for x in before + after):
-                levels.append(candle["high"])
+                if candle["high"] >= last_price:
+                    levels.append(candle["high"])
 
     if not levels:
         return None
 
-    midpoint = (zone["low"] + zone["high"]) / 2
-    tolerance = midpoint * 0.0015
-
-    def distance_to_zone(level):
-        if zone["low"] <= level <= zone["high"]:
-            return 0
-        return min(abs(level - zone["low"]), abs(level - zone["high"]))
-
-    nearest = min(levels, key=distance_to_zone)
-
-    if distance_to_zone(nearest) > tolerance:
+    # Prefer the closest confirmed level to current price.
+    level = min(levels, key=lambda x: abs(last_price - x))
+    tolerance = last_price * (SR_TOLERANCE_PERCENT / 100.0)
+    if abs(last_price - level) > tolerance:
         return None
 
     return {
-        "level": nearest,
+        "level": level,
         "type": "Support" if direction == "BUY" else "Resistance",
     }
 
-# ------------------------- CRT HELPERS ----------------------
 
-def find_choch(candles, direction, sweep_index, lookback=5):
+def find_liquidity_sweep(candles, direction, level):
     """
-    Find the first completed 15m close through the opposing local
-    structure after the CRT sweep/reclaim candle.
+    Find the latest completed 15M sweep of a recent swing:
+    BUY: price runs below a recent swing low near 4H support,
+         then closes back above that swing low and near/above support.
+    SELL: price runs above a recent swing high near 4H resistance,
+          then closes back below that swing high and near/below resistance.
     """
-    for i in range(sweep_index + 1, len(candles)):
+    start = max(2, len(candles) - LIQUIDITY_LOOKBACK_15M - 1)
+
+    for i in range(len(candles) - 2, start - 1, -1):
+        prior = candles[max(0, i - LIQUIDITY_LOOKBACK_15M):i]
+        if len(prior) < 5:
+            continue
+        candle = candles[i]
+
+        if direction == "BUY":
+            swing = min(x["low"] for x in prior)
+            swept = candle["low"] < swing and candle["close"] > swing
+            near_level = abs(candle["low"] - level) <= level * (
+                SR_TOLERANCE_PERCENT / 100.0
+            )
+        else:
+            swing = max(x["high"] for x in prior)
+            swept = candle["high"] > swing and candle["close"] < swing
+            near_level = abs(candle["high"] - level) <= level * (
+                SR_TOLERANCE_PERCENT / 100.0
+            )
+
+        if swept and near_level:
+            return i, swing
+
+    return None, None
+
+
+def find_choch(candles, direction, sweep_index, lookback=CHOCH_LOOKBACK_15M):
+    """Find a close through opposing short-term structure after the sweep."""
+    for i in range(sweep_index + 1, len(candles) - 1):
         prior = candles[max(sweep_index, i - lookback):i]
         if len(prior) < 2:
             continue
-        if direction == "BUY" and candles[i]["close"] > max(x["high"] for x in prior):
+        if direction == "BUY" and candles[i]["close"] > max(
+            x["high"] for x in prior
+        ):
             return i
-        if direction == "SELL" and candles[i]["close"] < min(x["low"] for x in prior):
+        if direction == "SELL" and candles[i]["close"] < min(
+            x["low"] for x in prior
+        ):
             return i
     return None
 
 
 def find_fvg(candles, direction, start_index, end_index):
-    """Find the newest three-candle FVG formed within the index range."""
-    for i in range(end_index, start_index + 1, -1):
+    """Find the newest three-candle fair value gap."""
+    for i in range(end_index, max(start_index + 1, 1), -1):
         if i < 2:
             continue
         first = candles[i - 2]
         third = candles[i]
+
         if direction == "BUY" and third["low"] > first["high"]:
             return {
                 "low": first["high"],
@@ -220,13 +263,11 @@ def find_fvg(candles, direction, start_index, end_index):
     return None
 
 
-def find_order_block(candles, direction, start_index, choch_index):
-    """
-    Find the latest opposite-colour candle before the CHoCH candle
-    whose high/low is broken by the CHoCH move.
-    """
-    for i in range(choch_index - 1, max(start_index - 1, choch_index - 9), -1):
+def find_order_block(candles, direction, sweep_index, choch_index):
+    """Find the latest opposite-colour candle before the CHoCH impulse."""
+    for i in range(choch_index - 1, max(sweep_index, choch_index - 9), -1):
         candle = candles[i]
+
         if direction == "BUY" and candle["close"] < candle["open"]:
             if candles[choch_index]["close"] > candle["high"]:
                 return {
@@ -235,6 +276,7 @@ def find_order_block(candles, direction, start_index, choch_index):
                     "time": candle["time"],
                     "kind": "Order Block",
                 }
+
         if direction == "SELL" and candle["close"] > candle["open"]:
             if candles[choch_index]["close"] < candle["low"]:
                 return {
@@ -243,84 +285,46 @@ def find_order_block(candles, direction, start_index, choch_index):
                     "time": candle["time"],
                     "kind": "Order Block",
                 }
+
     return None
 
 
-def zone_after_choch(candles, direction, sweep_index, choch_index):
-    """Use the most recent valid 15m OB or FVG; either one is enough."""
-    ob = find_order_block(candles, direction, sweep_index + 1, choch_index)
+def find_entry_zone(candles, direction, sweep_index, choch_index):
+    """Use the newest valid OB or FVG. Either one is sufficient."""
+    ob = find_order_block(candles, direction, sweep_index, choch_index)
     fvg = find_fvg(candles, direction, sweep_index + 1, choch_index)
-
     choices = [z for z in (ob, fvg) if z and z["low"] < z["high"]]
     if not choices:
         return None
     return max(choices, key=lambda z: z["time"])
 
 
-def detect_crt_setup(candles_15m, candles_4h, direction):
-    """
-    Return a signal only when the latest closed 15m candle is the
-    confirmation candle following a retest of the selected zone.
-    """
-    if len(candles_4h) < 2 or len(candles_15m) < 30:
+def detect_ict_setup(candles_15m, candles_4h, direction):
+    """Return a signal only after a retest and a separate closed confirmation."""
+    if len(candles_4h) < 10 or len(candles_15m) < 40:
         return None, "Not enough completed 4H/15M candles."
 
-    latest_15m = candles_15m[-1]
-    current_4h_bucket = (
-        int(latest_15m["time"].timestamp()) // 14400
-    ) * 14400
+    sr = find_4h_support_resistance(candles_4h, direction)
+    if sr is None:
+        wanted = "Support" if direction == "BUY" else "Resistance"
+        return None, f"No nearby confirmed 4H {wanted} level."
 
-    # The range is the immediately preceding completed 4H candle.
-    previous_4h = next(
-        (
-            c for c in reversed(candles_4h)
-            if int(c["time"].timestamp()) == current_4h_bucket - 14400
-        ),
-        None,
+    sweep_index, swept_level = find_liquidity_sweep(
+        candles_15m, direction, sr["level"]
     )
-    if previous_4h is None:
-        return None, "Previous completed 4H CRT range is not available."
-
-    range_high = previous_4h["high"]
-    range_low = previous_4h["low"]
-
-    current_block = [
-        c for c in candles_15m
-        if int(c["time"].timestamp()) >= current_4h_bucket
-    ]
-    if len(current_block) < 3:
-        return None, "Waiting for more 15M candles in the current 4H block."
-
-    # Locate a sweep and reclaim of one edge of the previous 4H range.
-    sweep_index = None
-    for i, candle in enumerate(candles_15m):
-        if int(candle["time"].timestamp()) < current_4h_bucket:
-            continue
-        if direction == "BUY":
-            swept = candle["low"] < range_low and range_low < candle["close"] < range_high
-        else:
-            swept = candle["high"] > range_high and range_low < candle["close"] < range_high
-        if swept:
-            sweep_index = i
-
     if sweep_index is None:
-        return None, f"No {direction} CRT sweep/reclaim of the previous 4H range."
+        return None, "Waiting for 15M liquidity sweep near 4H S/R."
 
     choch_index = find_choch(candles_15m, direction, sweep_index)
     if choch_index is None:
-        return None, "Waiting for mandatory 15M CHoCH."
+        return None, "Waiting for 15M CHoCH/MSS after liquidity sweep."
 
-    zone = zone_after_choch(candles_15m, direction, sweep_index, choch_index)
+    zone = find_entry_zone(candles_15m, direction, sweep_index, choch_index)
     if zone is None:
-        return None, "No valid 15M Order Block or FVG after CHoCH."
+        return None, "No valid 15M Order Block or FVG after CHoCH/MSS."
 
-    sr = find_support_resistance(candles_4h, direction, zone)
-    if sr is None:
-        return None, (
-            f"No nearby 4H {'Support' if direction == 'BUY' else 'Resistance'} "
-            "confirmation."
-        )
-    # Wait for a retest, then a separate confirmation candle.
+    # The retest must be the penultimate completed bar, followed by
+    # a separate confirmation candle as the latest completed bar.
     retest_index = None
     for i in range(choch_index + 1, len(candles_15m) - 1):
         candle = candles_15m[i]
@@ -334,10 +338,10 @@ def detect_crt_setup(candles_15m, candles_4h, direction):
             retest_index = i
 
     if retest_index is None or retest_index != len(candles_15m) - 2:
-        return None, "Waiting for a fresh 15M zone retest, then confirmation candle."
+        return None, "Waiting for OB/FVG retest, then a separate confirmation candle."
 
-    confirmation = candles_15m[-1]
     retest = candles_15m[retest_index]
+    confirmation = candles_15m[-1]
 
     if direction == "BUY":
         confirmed = (
@@ -357,14 +361,22 @@ def detect_crt_setup(candles_15m, candles_4h, direction):
 
     entry = confirmation["close"]
     recent = candles_15m[max(0, len(candles_15m) - 5):]
-    buffer = entry * 0.0001
+    buffer = entry * (SL_BUFFER_PERCENT / 100.0)
 
     if direction == "BUY":
-        stop_loss = min(zone["low"], min(x["low"] for x in recent)) - buffer
+        stop_loss = min(
+            zone["low"],
+            min(x["low"] for x in recent),
+            swept_level,
+        ) - buffer
         risk_distance = entry - stop_loss
         take_profit = entry + risk_distance * REWARD_RISK
     else:
-        stop_loss = max(zone["high"], max(x["high"] for x in recent)) + buffer
+        stop_loss = max(
+            zone["high"],
+            max(x["high"] for x in recent),
+            swept_level,
+        ) + buffer
         risk_distance = stop_loss - entry
         take_profit = entry - risk_distance * REWARD_RISK
 
@@ -379,16 +391,17 @@ def detect_crt_setup(candles_15m, candles_4h, direction):
         "zone_low": zone["low"],
         "zone_high": zone["high"],
         "zone_type": zone["kind"],
-        "crt_high": range_high,
-        "crt_low": range_low,
         "sr_type": sr["type"],
         "sr_level": sr["level"],
+        "swept_level": swept_level,
         "signal_time": confirmation["time"].isoformat(),
         "signal_key": (
             f"{confirmation['time'].isoformat()}|{direction}|"
             f"{zone['kind']}|{zone['low']:.6f}|{zone['high']:.6f}"
         ),
     }, ""
+
+
 # ------------------------- NEWS FILTER ----------------------
 
 def get_high_impact_events():
@@ -415,6 +428,7 @@ def get_high_impact_events():
 
 
 def is_news_blocked(pair):
+    # JPY is intentionally excluded, matching the requested news-filter setup.
     currencies = {
         "EUR/USD": {"EUR", "USD"},
         "GBP/JPY": {"GBP"},
@@ -434,9 +448,11 @@ def is_news_blocked(pair):
             currency = str(event.get("country", "")).upper()
             if currency not in currencies:
                 continue
+
             date_text = event.get("date")
             if not date_text:
                 continue
+
             event_time = datetime.fromisoformat(
                 str(date_text).replace("Z", "+00:00")
             )
@@ -444,10 +460,14 @@ def is_news_blocked(pair):
                 event_time = event_time.replace(tzinfo=UTC)
             else:
                 event_time = event_time.astimezone(UTC)
+
             if abs((event_time - now).total_seconds()) <= 15 * 60:
-                return True, f"High impact news: {event.get('title', 'High impact news')}"
+                return True, (
+                    f"High impact news: {event.get('title', 'High impact news')}"
+                )
         except (TypeError, ValueError):
             continue
+
     return False, ""
 
 
@@ -457,15 +477,16 @@ def get_signal(pair, yahoo_symbol):
     candles_15m = get_candles(yahoo_symbol)
     candles_4h = build_4h_candles(candles_15m)
 
-    buy_signal, buy_reason = detect_crt_setup(
+    buy_signal, buy_reason = detect_ict_setup(
         candles_15m, candles_4h, "BUY"
     )
-    sell_signal, sell_reason = detect_crt_setup(
+    sell_signal, sell_reason = detect_ict_setup(
         candles_15m, candles_4h, "SELL"
     )
 
     if buy_signal and sell_signal:
-        return None, "Conflicting BUY and SELL CRT conditions."
+        return None, "Conflicting BUY and SELL ICT conditions."
+
     if not buy_signal and not sell_signal:
         return None, f"BUY: {buy_reason} | SELL: {sell_reason}"
 
@@ -506,17 +527,21 @@ def record_signal(signal):
 def update_trade_results():
     trades = load_trades()
     changed = False
+
     for trade in trades:
         if trade.get("status") != "OPEN":
             continue
+
         symbol = SYMBOLS.get(trade.get("pair"))
         if not symbol:
             continue
+
         try:
             candles = get_candles(symbol)
             entry_time = datetime.fromisoformat(trade["signal_time"])
             if entry_time.tzinfo is None:
                 entry_time = entry_time.replace(tzinfo=UTC)
+
             later_candles = [c for c in candles if c["time"] > entry_time]
             direction = trade["direction"]
             sl = float(trade["stop_loss"])
@@ -530,21 +555,28 @@ def update_trade_results():
                     hit_sl = candle["high"] >= sl
                     hit_tp = candle["low"] <= tp
 
-                # Conservative rule: if both are hit in one 15m bar, count loss.
+                # Conservative: if SL and TP are both touched in one bar,
+                # record the loss because intrabar order is unknown.
                 if hit_sl:
                     trade["status"] = "LOSS"
                     trade["result_r"] = -1
                     trade["closed_at"] = candle["time"].isoformat()
                     changed = True
                     break
+
                 if hit_tp:
                     trade["status"] = "WIN"
                     trade["result_r"] = REWARD_RISK
                     trade["closed_at"] = candle["time"].isoformat()
                     changed = True
                     break
+
         except Exception as exc:
-            logger.warning("Could not update trade %s: %s", trade.get("pair"), exc)
+            logger.warning(
+                "Could not update trade %s: %s",
+                trade.get("pair"),
+                exc,
+            )
 
     if changed:
         save_trades(trades)
@@ -554,6 +586,7 @@ def make_daily_report():
     trades = load_trades()
     today = datetime.now(QATAR).date()
     todays = []
+
     for trade in trades:
         try:
             created = datetime.fromisoformat(trade["created_at"])
@@ -572,7 +605,8 @@ def make_daily_report():
 
     return (
         f"📊 Daily report — {today.isoformat()} (Qatar)\n\n"
-        f"Trades: {len(todays)}\nWins: {wins}\nLosses: {losses}\nOpen: {opened}\n"
+        f"Trades: {len(todays)}\nWins: {wins}\nLosses: {losses}\n"
+        f"Open: {opened}\n"
         f"Net result: {net_r:+.1f}R\n"
         f"Estimated result: {estimated_percent:+.1f}% "
         "(paper estimate at 1% risk per trade)\n\n"
@@ -589,38 +623,41 @@ def is_trading_time():
 
 def format_signal(signal):
     decimals = 3 if signal["pair"] == "GBP/JPY" else 5
+
     return (
-        f"📈 CRT SIGNAL — {signal['pair']}\n\n"
+        f"📈 ICT SIGNAL — {signal['pair']}\n\n"
         f"Direction: {signal['direction']}\n"
-        "Setup: Previous 4H candle range sweep + 15M CHoCH\n"
-        f"15M entry zone: {signal['zone_type']}\n"
-        f"CRT range: {signal['crt_low']:.{decimals}f} – "
-        f"{signal['crt_high']:.{decimals}f}\n"
-        f"Entry zone: {signal['zone_low']:.{decimals}f} – "
+        "Strategy: 4H Support/Resistance + 15M ICT confirmation\n"
+        f"4H {signal['sr_type']}: {signal['sr_level']:.{decimals}f}\n"
+        f"15M liquidity sweep: {signal['swept_level']:.{decimals}f}\n"
+        f"Entry zone: {signal['zone_type']}\n"
+        f"Zone: {signal['zone_low']:.{decimals}f} – "
         f"{signal['zone_high']:.{decimals}f}\n\n"
-     f"{signal['sr_type']}: {signal['sr_level']:.{decimals}f}\n" 
-  f"Entry: {signal['entry']:.{decimals}f}\n"
+        f"Entry: {signal['entry']:.{decimals}f}\n"
         f"Stop Loss: {signal['stop_loss']:.{decimals}f}\n"
         f"Take Profit: {signal['take_profit']:.{decimals}f}\n\n"
         f"Risk plan: {RISK_PERCENT:.1f}% | RR 1:{REWARD_RISK:.0f}\n"
-        "15M retest and confirmation candle closed.\n"
+        "15M CHoCH/MSS, zone retest and closed confirmation candle confirmed.\n"
         "Manual trading only. Check the price on Exness before entry.\n"
         "Data source: Yahoo Finance; price may differ from Exness."
     )
 
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     CHAT_IDS.add(update.effective_chat.id)
+
     await update.message.reply_text(
-        "Welcome to the Forex CRT Signal Bot.\n\n"
+        "Welcome to the Forex ICT Signal Bot.\n\n"
         "Pairs: EUR/USD and GBP/JPY only\n"
-        "CRT range: Previous completed 4H candle High/Low\n"
-        "Confirmation: 15M sweep/reclaim + CHoCH\n"
-        "Entry: 15M Order Block OR FVG retest + closed confirmation candle\n"
+        "Higher timeframe: 4H Support & Resistance\n"
+        "Entry timeframe: 15M\n"
+        "Setup: Liquidity sweep + CHoCH/MSS\n"
+        "Entry: Order Block OR FVG retest + closed confirmation candle\n"
         "Risk plan: 1% | Risk/Reward: 1:2\n"
         "Trading hours: 02:00–23:00 Qatar time\n"
         "Daily report: 23:30 Qatar time\n\n"
         "Commands:\n"
-        "/signal — check for a confirmed CRT setup\n"
+        "/signal — check for a confirmed ICT setup\n"
         "/start — register this chat for reports\n\n"
         "Signals only; the bot does not place trades."
     )
@@ -636,33 +673,44 @@ async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    await update.message.reply_text("Checking EUR/USD and GBP/JPY CRT setup...")
+    await update.message.reply_text(
+        "Checking EUR/USD and GBP/JPY ICT setups..."
+    )
+
     sent = 0
+
     for pair, symbol in SYMBOLS.items():
         try:
             blocked, reason = is_news_blocked(pair)
             if blocked:
                 logger.info("%s blocked: %s", pair, reason)
                 continue
-            signal, message = await asyncio.to_thread(get_signal, pair, symbol)
+
+            signal, message = await asyncio.to_thread(
+                get_signal, pair, symbol
+            )
+
             if not signal:
                 logger.info("%s: %s", pair, message)
                 continue
+
             key = signal["signal_key"]
             if LAST_SIGNALS.get(pair) == key:
                 continue
+
             record_signal(signal)
             LAST_SIGNALS[pair] = key
             await update.message.reply_text(format_signal(signal))
             sent += 1
+
         except Exception:
             logger.exception("Signal check failed for %s", pair)
 
     if sent == 0:
         await update.message.reply_text(
-            "No confirmed CRT setup right now.\n"
-            "The bot waits for the full 4H range sweep, 15M CHoCH, "
-            "OB or FVG retest, and a closed confirmation candle."
+            "No confirmed ICT setup right now.\n"
+            "The bot waits for 4H Support/Resistance, 15M liquidity sweep, "
+            "CHoCH/MSS, OB or FVG retest, and a closed confirmation candle."
         )
 
 
@@ -684,15 +732,22 @@ async def background_tasks(application: Application):
                     if blocked:
                         logger.info("%s blocked: %s", pair, reason)
                         continue
-                    signal, message = await asyncio.to_thread(get_signal, pair, symbol)
+
+                    signal, message = await asyncio.to_thread(
+                        get_signal, pair, symbol
+                    )
+
                     if not signal:
                         logger.info("%s: %s", pair, message)
                         continue
+
                     key = signal["signal_key"]
                     if LAST_SIGNALS.get(pair) == key:
                         continue
+
                     record_signal(signal)
                     LAST_SIGNALS[pair] = key
+
                     for chat_id in list(CHAT_IDS):
                         try:
                             await application.bot.send_message(
@@ -700,12 +755,18 @@ async def background_tasks(application: Application):
                                 text=format_signal(signal),
                             )
                         except Exception:
-                            logger.exception("Could not send signal to %s", chat_id)
+                            logger.exception(
+                                "Could not send signal to %s", chat_id
+                            )
+
                 except Exception:
-                    logger.exception("Automatic signal check failed for %s", pair)
+                    logger.exception(
+                        "Automatic signal check failed for %s", pair
+                    )
 
         now = datetime.now(QATAR)
         today = now.date()
+
         if (
             now.hour == DAILY_REPORT_HOUR
             and now.minute >= DAILY_REPORT_MINUTE
@@ -713,12 +774,20 @@ async def background_tasks(application: Application):
         ):
             try:
                 report = await asyncio.to_thread(make_daily_report)
+
                 for chat_id in list(CHAT_IDS):
                     try:
-                        await application.bot.send_message(chat_id=chat_id, text=report)
+                        await application.bot.send_message(
+                            chat_id=chat_id,
+                            text=report,
+                        )
                     except Exception:
-                        logger.exception("Could not send daily report to %s", chat_id)
+                        logger.exception(
+                            "Could not send daily report to %s", chat_id
+                        )
+
                 LAST_REPORT_DATE = today
+
             except Exception:
                 logger.exception("Daily report failed.")
 
@@ -744,10 +813,11 @@ def main():
         .post_init(post_init)
         .build()
     )
+
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("signal", signal_command))
 
-    logger.info("Forex CRT bot is starting.")
+    logger.info("Forex ICT bot is starting.")
     application.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=True,
