@@ -11,30 +11,15 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 from telegram.request import HTTPXRequest
 
 # ============================================================
-# ICT + SUPPORT & RESISTANCE SIGNAL BOT
-# Higher timeframe: 1H structure / Support & Resistance
-# Entry timeframe: 5M
-# Pairs: EUR/USD and GBP/JPY
-# Signals only. No automatic trading or order execution.
-#
-# Setup:
-# 1) Find confirmed 1H swing Support/Resistance.
-# 2) On 5M, require a liquidity sweep near that 1H level.
-# 3) Require a 5M CHoCH/MSS after the sweep.
-# 4) Require a valid 5M Order Block OR Fair Value Gap.
-# 5) Wait for a later retest and a separate completed 5M
-#    confirmation candle.
+# Forex ICT Signal Bot — 1H Support/Resistance + 5M entry
+# Signals only. No automatic trade execution.
 # ============================================================
 
 TOKEN = os.getenv("BOT_TOKEN")
 if not TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is missing.")
 
-SYMBOLS = {
-    "EUR/USD": "EURUSD=X",
-    "GBP/JPY": "GBPJPY=X",
-}
-
+SYMBOLS = {"EUR/USD": "EURUSD=X", "GBP/JPY": "GBPJPY=X"}
 QATAR = ZoneInfo("Asia/Qatar")
 UTC = timezone.utc
 
@@ -45,10 +30,11 @@ TRADING_END_HOUR = 23
 DAILY_REPORT_HOUR = 23
 DAILY_REPORT_MINUTE = 30
 
-# Strategy tuning defaults. These are rule parameters, not guarantees.
+# Strategy tuning
 SR_LOOKBACK_1H = 80
 SWING_SIDE_BARS = 2
 SR_TOLERANCE_PERCENT = 0.20
+MAX_SR_DISTANCE_PERCENT = 0.50
 LIQUIDITY_LOOKBACK_5M = 25
 CHOCH_LOOKBACK_5M = 6
 SL_BUFFER_PERCENT = 0.01
@@ -72,18 +58,15 @@ LAST_REPORT_DATE = None
 # ------------------------- MARKET DATA ----------------------
 
 def get_candles(symbol, interval):
-    """Download completed candles for the requested Yahoo interval."""
     params = {"range": "60d", "interval": interval}
-    headers = {"User-Agent": "Mozilla/5.0"}
     response = requests.get(
         DATA_URL.format(symbol),
         params=params,
-        headers=headers,
+        headers={"User-Agent": "Mozilla/5.0"},
         timeout=20,
     )
     response.raise_for_status()
     payload = response.json()
-
     result = payload.get("chart", {}).get("result")
     if not result:
         raise ValueError(f"Yahoo Finance returned no {interval} candle data.")
@@ -91,18 +74,15 @@ def get_candles(symbol, interval):
     item = result[0]
     timestamps = item.get("timestamp") or []
     quote = item.get("indicators", {}).get("quote", [{}])[0]
-
     minutes = {"5m": 5, "60m": 60}.get(interval)
     if minutes is None:
-        raise ValueError(f"Unsupported candle interval: {interval}")
+        raise ValueError(f"Unsupported interval: {interval}")
 
     candles = []
     for i, stamp in enumerate(timestamps):
         try:
-            o = quote["open"][i]
-            h = quote["high"][i]
-            low = quote["low"][i]
-            c = quote["close"][i]
+            o, h = quote["open"][i], quote["high"][i]
+            low, c = quote["low"][i], quote["close"][i]
             if None in (o, h, low, c):
                 continue
             candles.append({
@@ -116,30 +96,30 @@ def get_candles(symbol, interval):
             continue
 
     candles.sort(key=lambda x: x["time"])
+    now = datetime.now(UTC)
     candles = [
         c for c in candles
-        if c["time"] + timedelta(minutes=minutes) <= datetime.now(UTC)
+        if c["time"] + timedelta(minutes=minutes) <= now
     ]
-
     minimum = 100 if interval == "5m" else 20
     if len(candles) < minimum:
         raise ValueError(
-            f"Not enough completed {interval} candles received "
-            f"({len(candles)})."
+            f"Not enough completed {interval} candles ({len(candles)})."
         )
     return candles
 
 
-# ------------------------- ICT + S/R HELPERS -----------------
+# ------------------------- 1H SUPPORT / RESISTANCE ----------
 
-def find_1h_support_resistance(candles_1h, direction):
-    """Find the nearest confirmed 1H swing low/high to current price."""
+def find_1h_levels(candles_1h, direction):
+    """Return several nearby confirmed 1H swing levels, not just one."""
     history = candles_1h[-SR_LOOKBACK_1H:]
     if len(history) < SWING_SIDE_BARS * 2 + 3:
-        return None
+        return []
 
+    current_price = history[-1]["close"]
+    max_distance = current_price * MAX_SR_DISTANCE_PERCENT / 100
     levels = []
-    last_price = history[-1]["close"]
 
     for i in range(SWING_SIDE_BARS, len(history) - SWING_SIDE_BARS):
         candle = history[i]
@@ -147,35 +127,47 @@ def find_1h_support_resistance(candles_1h, direction):
         after = history[i + 1:i + SWING_SIDE_BARS + 1]
 
         if direction == "BUY":
-            if all(candle["low"] <= x["low"] for x in before + after):
-                if candle["low"] <= last_price:
-                    levels.append(candle["low"])
+            is_swing = all(candle["low"] <= x["low"] for x in before + after)
+            level = candle["low"]
+            is_correct_side = level <= current_price
+            level_type = "Support"
         else:
-            if all(candle["high"] >= x["high"] for x in before + after):
-                if candle["high"] >= last_price:
-                    levels.append(candle["high"])
+            is_swing = all(candle["high"] >= x["high"] for x in before + after)
+            level = candle["high"]
+            is_correct_side = level >= current_price
+            level_type = "Resistance"
 
+        if (
+            is_swing
+            and is_correct_side
+            and abs(current_price - level) <= max_distance
+        ):
+            # Merge almost identical swing levels.
+            if not any(
+                abs(existing["level"] - level)
+                <= current_price * 0.00015
+                for existing in levels
+            ):
+                levels.append({"level": level, "type": level_type})
+
+    levels.sort(key=lambda x: abs(current_price - x["level"]))
+    return levels[:8]
+
+
+# ------------------------- 5M ICT HELPERS -------------------
+
+def find_liquidity_sweep(candles, direction, levels):
+    """
+    Match a recent completed 5M liquidity sweep to ANY nearby 1H level.
+    This fixes the previous logic, which selected one 1H level first
+    and could miss a valid sweep at another nearby swing level.
+    """
     if not levels:
-        return None
+        return None, None, None
 
-    level = min(levels, key=lambda x: abs(last_price - x))
-    tolerance = last_price * (SR_TOLERANCE_PERCENT / 100.0)
-    if abs(last_price - level) > tolerance:
-        return None
-
-    return {
-        "level": level,
-        "type": "Support" if direction == "BUY" else "Resistance",
-    }
-
-
-def find_liquidity_sweep(candles, direction, level):
-    """
-    Find a completed 5M sweep of a recent local swing near the 1H level.
-    BUY: runs below a recent swing low, then closes back above it.
-    SELL: runs above a recent swing high, then closes back below it.
-    """
     start = max(2, len(candles) - LIQUIDITY_LOOKBACK_5M - 1)
+    current_price = candles[-1]["close"]
+    tolerance = current_price * SR_TOLERANCE_PERCENT / 100
 
     for i in range(len(candles) - 2, start - 1, -1):
         prior = candles[max(0, i - LIQUIDITY_LOOKBACK_5M):i]
@@ -184,114 +176,93 @@ def find_liquidity_sweep(candles, direction, level):
         candle = candles[i]
 
         if direction == "BUY":
-            swing = min(x["low"] for x in prior)
-            swept = candle["low"] < swing and candle["close"] > swing
-            near_level = abs(candle["low"] - level) <= level * (
-                SR_TOLERANCE_PERCENT / 100.0
-            )
+            swept_level = min(x["low"] for x in prior)
+            swept = candle["low"] < swept_level and candle["close"] > swept_level
+            sweep_price = candle["low"]
         else:
-            swing = max(x["high"] for x in prior)
-            swept = candle["high"] > swing and candle["close"] < swing
-            near_level = abs(candle["high"] - level) <= level * (
-                SR_TOLERANCE_PERCENT / 100.0
-            )
+            swept_level = max(x["high"] for x in prior)
+            swept = candle["high"] > swept_level and candle["close"] < swept_level
+            sweep_price = candle["high"]
 
-        if swept and near_level:
-            return i, swing
+        if not swept:
+            continue
 
-    return None, None
+        matching_sr = min(
+            levels,
+            key=lambda x: abs(sweep_price - x["level"]),
+        )
+        if abs(sweep_price - matching_sr["level"]) <= tolerance:
+            return i, swept_level, matching_sr
+
+    return None, None, None
 
 
 def find_choch(candles, direction, sweep_index, lookback=CHOCH_LOOKBACK_5M):
-    """Find a close through opposing short-term structure after the sweep."""
     for i in range(sweep_index + 1, len(candles) - 1):
         prior = candles[max(sweep_index, i - lookback):i]
         if len(prior) < 2:
             continue
-        if direction == "BUY" and candles[i]["close"] > max(
-            x["high"] for x in prior
-        ):
+        if direction == "BUY" and candles[i]["close"] > max(x["high"] for x in prior):
             return i
-        if direction == "SELL" and candles[i]["close"] < min(
-            x["low"] for x in prior
-        ):
+        if direction == "SELL" and candles[i]["close"] < min(x["low"] for x in prior):
             return i
     return None
 
 
 def find_fvg(candles, direction, start_index, end_index):
-    """Find the newest three-candle fair value gap."""
     for i in range(end_index, max(start_index + 1, 1), -1):
         if i < 2:
             continue
-        first = candles[i - 2]
-        third = candles[i]
-
+        first, third = candles[i - 2], candles[i]
         if direction == "BUY" and third["low"] > first["high"]:
             return {
-                "low": first["high"],
-                "high": third["low"],
-                "time": third["time"],
-                "kind": "FVG",
+                "low": first["high"], "high": third["low"],
+                "time": third["time"], "kind": "FVG",
             }
         if direction == "SELL" and third["high"] < first["low"]:
             return {
-                "low": third["high"],
-                "high": first["low"],
-                "time": third["time"],
-                "kind": "FVG",
+                "low": third["high"], "high": first["low"],
+                "time": third["time"], "kind": "FVG",
             }
     return None
 
 
 def find_order_block(candles, direction, sweep_index, choch_index):
-    """Find the latest opposite-colour candle before the CHoCH impulse."""
     for i in range(choch_index - 1, max(sweep_index, choch_index - 9), -1):
         candle = candles[i]
-
         if direction == "BUY" and candle["close"] < candle["open"]:
             if candles[choch_index]["close"] > candle["high"]:
                 return {
-                    "low": candle["low"],
-                    "high": candle["open"],
-                    "time": candle["time"],
-                    "kind": "Order Block",
+                    "low": candle["low"], "high": candle["open"],
+                    "time": candle["time"], "kind": "Order Block",
                 }
-
         if direction == "SELL" and candle["close"] > candle["open"]:
             if candles[choch_index]["close"] < candle["low"]:
                 return {
-                    "low": candle["open"],
-                    "high": candle["high"],
-                    "time": candle["time"],
-                    "kind": "Order Block",
+                    "low": candle["open"], "high": candle["high"],
+                    "time": candle["time"], "kind": "Order Block",
                 }
-
     return None
 
 
 def find_entry_zone(candles, direction, sweep_index, choch_index):
-    """Use the newest valid OB or FVG. Either one is sufficient."""
     ob = find_order_block(candles, direction, sweep_index, choch_index)
     fvg = find_fvg(candles, direction, sweep_index + 1, choch_index)
     choices = [z for z in (ob, fvg) if z and z["low"] < z["high"]]
-    if not choices:
-        return None
-    return max(choices, key=lambda z: z["time"])
+    return max(choices, key=lambda z: z["time"]) if choices else None
 
 
 def detect_ict_setup(candles_5m, candles_1h, direction):
-    """Signal only after retest and a separate completed 5M confirmation."""
     if len(candles_1h) < 10 or len(candles_5m) < 40:
         return None, "Not enough completed 1H/5M candles."
 
-    sr = find_1h_support_resistance(candles_1h, direction)
-    if sr is None:
+    levels = find_1h_levels(candles_1h, direction)
+    if not levels:
         wanted = "Support" if direction == "BUY" else "Resistance"
         return None, f"No nearby confirmed 1H {wanted} level."
 
-    sweep_index, swept_level = find_liquidity_sweep(
-        candles_5m, direction, sr["level"]
+    sweep_index, swept_level, sr = find_liquidity_sweep(
+        candles_5m, direction, levels
     )
     if sweep_index is None:
         return None, "Waiting for 5M liquidity sweep near 1H S/R."
@@ -304,21 +275,18 @@ def detect_ict_setup(candles_5m, candles_1h, direction):
     if zone is None:
         return None, "No valid 5M Order Block or FVG after CHoCH/MSS."
 
-    # Retest candle and confirmation candle must be separate completed bars.
+    # Retest and confirmation must be two distinct completed 5M candles.
     retest_index = None
     for i in range(choch_index + 1, len(candles_5m) - 1):
         candle = candles_5m[i]
         if candle["time"] <= zone["time"]:
             continue
-        touched = (
-            candle["low"] <= zone["high"]
-            and candle["high"] >= zone["low"]
-        )
+        touched = candle["low"] <= zone["high"] and candle["high"] >= zone["low"]
         if touched:
             retest_index = i
 
     if retest_index is None or retest_index != len(candles_5m) - 2:
-        return None, "Waiting for OB/FVG retest, then a separate confirmation candle."
+        return None, "Waiting for OB/FVG retest, then separate confirmation candle."
 
     retest = candles_5m[retest_index]
     confirmation = candles_5m[-1]
@@ -337,25 +305,21 @@ def detect_ict_setup(candles_5m, candles_1h, direction):
         )
 
     if not confirmed:
-        return None, "Retest seen; waiting for a completed 5M confirmation candle."
+        return None, "Retest seen; waiting for completed 5M confirmation candle."
 
     entry = confirmation["close"]
-    recent = candles_5m[max(0, len(candles_5m) - 5):]
-    buffer = entry * (SL_BUFFER_PERCENT / 100.0)
+    recent = candles_5m[-5:]
+    buffer = entry * SL_BUFFER_PERCENT / 100
 
     if direction == "BUY":
         stop_loss = min(
-            zone["low"],
-            min(x["low"] for x in recent),
-            swept_level,
+            zone["low"], min(x["low"] for x in recent), swept_level
         ) - buffer
         risk_distance = entry - stop_loss
         take_profit = entry + risk_distance * REWARD_RISK
     else:
         stop_loss = max(
-            zone["high"],
-            max(x["high"] for x in recent),
-            swept_level,
+            zone["high"], max(x["high"] for x in recent), swept_level
         ) + buffer
         risk_distance = stop_loss - entry
         take_profit = entry - risk_distance * REWARD_RISK
@@ -382,10 +346,9 @@ def detect_ict_setup(candles_5m, candles_1h, direction):
     }, ""
 
 
-# ------------------------- NEWS FILTER ----------------------
+# ------------------------- HIGH-IMPACT NEWS FILTER ----------
 
 def get_high_impact_events():
-    """Cache calendar for 30 minutes; unavailable calendar blocks signals."""
     now = datetime.now(UTC)
     checked = NEWS_CACHE["checked"]
     if checked and NEWS_CACHE["events"] is not None:
@@ -393,22 +356,19 @@ def get_high_impact_events():
             return NEWS_CACHE["events"]
 
     response = requests.get(
-        NEWS_URL,
-        headers={"User-Agent": "Mozilla/5.0"},
-        timeout=15,
+        NEWS_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=15
     )
     response.raise_for_status()
     events = response.json()
     if not isinstance(events, list) or not events:
         raise ValueError("Economic calendar is empty or invalid.")
-
     NEWS_CACHE["checked"] = now
     NEWS_CACHE["events"] = events
     return events
 
 
 def is_news_blocked(pair):
-    # JPY is intentionally excluded, matching the configured news filter.
+    # JPY remains excluded as previously configured.
     currencies = {
         "EUR/USD": {"EUR", "USD"},
         "GBP/JPY": {"GBP"},
@@ -425,14 +385,11 @@ def is_news_blocked(pair):
         try:
             if str(event.get("impact", "")).lower() != "high":
                 continue
-            currency = str(event.get("country", "")).upper()
-            if currency not in currencies:
+            if str(event.get("country", "")).upper() not in currencies:
                 continue
-
             date_text = event.get("date")
             if not date_text:
                 continue
-
             event_time = datetime.fromisoformat(
                 str(date_text).replace("Z", "+00:00")
             )
@@ -440,38 +397,28 @@ def is_news_blocked(pair):
                 event_time = event_time.replace(tzinfo=UTC)
             else:
                 event_time = event_time.astimezone(UTC)
-
             if abs((event_time - now).total_seconds()) <= 15 * 60:
-                return True, (
-                    f"High impact news: {event.get('title', 'High impact news')}"
-                )
+                return True, f"High impact news: {event.get('title', 'High impact news')}"
         except (TypeError, ValueError):
             continue
-
     return False, ""
 
 
 # ------------------------- SIGNAL ENGINE --------------------
 
 def get_signal(pair, yahoo_symbol):
-    # Download the two required timeframes independently.
     candles_5m = get_candles(yahoo_symbol, "5m")
     candles_1h = get_candles(yahoo_symbol, "60m")
 
-    buy_signal, buy_reason = detect_ict_setup(
-        candles_5m, candles_1h, "BUY"
-    )
-    sell_signal, sell_reason = detect_ict_setup(
-        candles_5m, candles_1h, "SELL"
-    )
+    buy, buy_reason = detect_ict_setup(candles_5m, candles_1h, "BUY")
+    sell, sell_reason = detect_ict_setup(candles_5m, candles_1h, "SELL")
 
-    if buy_signal and sell_signal:
+    if buy and sell:
         return None, "Conflicting BUY and SELL ICT conditions."
-
-    if not buy_signal and not sell_signal:
+    if not buy and not sell:
         return None, f"BUY: {buy_reason} | SELL: {sell_reason}"
 
-    result = buy_signal or sell_signal
+    result = buy or sell
     result["pair"] = pair
     return result, ""
 
@@ -480,26 +427,24 @@ def get_signal(pair, yahoo_symbol):
 
 def load_trades():
     try:
-        with open(TRADES_FILE, "r", encoding="utf-8") as file:
-            data = json.load(file)
+        with open(TRADES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
         return data if isinstance(data, list) else []
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return []
 
 
 def save_trades(trades):
-    temp_file = TRADES_FILE + ".tmp"
-    with open(temp_file, "w", encoding="utf-8") as file:
-        json.dump(trades, file, indent=2)
-    os.replace(temp_file, TRADES_FILE)
+    temp = TRADES_FILE + ".tmp"
+    with open(temp, "w", encoding="utf-8") as f:
+        json.dump(trades, f, indent=2)
+    os.replace(temp, TRADES_FILE)
 
 
 def record_signal(signal):
     trades = load_trades()
     trades.append({
-        **signal,
-        "status": "OPEN",
-        "result_r": None,
+        **signal, "status": "OPEN", "result_r": None,
         "created_at": datetime.now(UTC).isoformat(),
     })
     save_trades(trades)
@@ -508,67 +453,46 @@ def record_signal(signal):
 def update_trade_results():
     trades = load_trades()
     changed = False
-
     for trade in trades:
         if trade.get("status") != "OPEN":
             continue
-
         symbol = SYMBOLS.get(trade.get("pair"))
         if not symbol:
             continue
-
         try:
             candles = get_candles(symbol, "5m")
             entry_time = datetime.fromisoformat(trade["signal_time"])
             if entry_time.tzinfo is None:
                 entry_time = entry_time.replace(tzinfo=UTC)
-
-            later_candles = [c for c in candles if c["time"] > entry_time]
+            later = [c for c in candles if c["time"] > entry_time]
             direction = trade["direction"]
-            sl = float(trade["stop_loss"])
-            tp = float(trade["take_profit"])
-
-            for candle in later_candles:
+            sl, tp = float(trade["stop_loss"]), float(trade["take_profit"])
+            for candle in later:
                 if direction == "BUY":
-                    hit_sl = candle["low"] <= sl
-                    hit_tp = candle["high"] >= tp
+                    hit_sl, hit_tp = candle["low"] <= sl, candle["high"] >= tp
                 else:
-                    hit_sl = candle["high"] >= sl
-                    hit_tp = candle["low"] <= tp
-
-                # Conservative: if SL and TP are both touched in one bar,
-                # record the loss because intrabar order is unknown.
+                    hit_sl, hit_tp = candle["high"] >= sl, candle["low"] <= tp
+                # Conservative handling if both are hit in one candle.
                 if hit_sl:
-                    trade["status"] = "LOSS"
-                    trade["result_r"] = -1
-                    trade["closed_at"] = candle["time"].isoformat()
+                    trade.update(status="LOSS", result_r=-1,
+                                 closed_at=candle["time"].isoformat())
                     changed = True
                     break
-
                 if hit_tp:
-                    trade["status"] = "WIN"
-                    trade["result_r"] = REWARD_RISK
-                    trade["closed_at"] = candle["time"].isoformat()
+                    trade.update(status="WIN", result_r=REWARD_RISK,
+                                 closed_at=candle["time"].isoformat())
                     changed = True
                     break
-
         except Exception as exc:
-            logger.warning(
-                "Could not update trade %s: %s",
-                trade.get("pair"),
-                exc,
-            )
-
+            logger.warning("Could not update trade %s: %s", trade.get("pair"), exc)
     if changed:
         save_trades(trades)
 
 
 def make_daily_report():
-    trades = load_trades()
     today = datetime.now(QATAR).date()
     todays = []
-
-    for trade in trades:
+    for trade in load_trades():
         try:
             created = datetime.fromisoformat(trade["created_at"])
             if created.tzinfo is None:
@@ -578,20 +502,17 @@ def make_daily_report():
         except (KeyError, TypeError, ValueError):
             continue
 
-    wins = sum(1 for x in todays if x.get("status") == "WIN")
-    losses = sum(1 for x in todays if x.get("status") == "LOSS")
-    opened = sum(1 for x in todays if x.get("status") == "OPEN")
+    wins = sum(x.get("status") == "WIN" for x in todays)
+    losses = sum(x.get("status") == "LOSS" for x in todays)
+    opened = sum(x.get("status") == "OPEN" for x in todays)
     net_r = sum(float(x.get("result_r") or 0) for x in todays)
-    estimated_percent = net_r * RISK_PERCENT
-
     return (
         f"📊 Daily report — {today.isoformat()} (Qatar)\n\n"
         f"Trades: {len(todays)}\nWins: {wins}\nLosses: {losses}\n"
-        f"Open: {opened}\n"
-        f"Net result: {net_r:+.1f}R\n"
-        f"Estimated result: {estimated_percent:+.1f}% "
+        f"Open: {opened}\nNet result: {net_r:+.1f}R\n"
+        f"Estimated result: {net_r * RISK_PERCENT:+.1f}% "
         "(paper estimate at 1% risk per trade)\n\n"
-        "Note: This is a journal estimate, not verified broker P/L."
+        "Journal estimate only; not verified broker P/L."
     )
 
 
@@ -604,7 +525,6 @@ def is_trading_time():
 
 def format_signal(signal):
     decimals = 3 if signal["pair"] == "GBP/JPY" else 5
-
     return (
         f"📈 ICT SIGNAL — {signal['pair']}\n\n"
         f"Direction: {signal['direction']}\n"
@@ -618,15 +538,14 @@ def format_signal(signal):
         f"Stop Loss: {signal['stop_loss']:.{decimals}f}\n"
         f"Take Profit: {signal['take_profit']:.{decimals}f}\n\n"
         f"Risk plan: {RISK_PERCENT:.1f}% | RR 1:{REWARD_RISK:.0f}\n"
-        "5M CHoCH/MSS, zone retest and completed confirmation candle confirmed.\n"
-        "Manual trading only. Check the price on Exness before entry.\n"
-        "Data source: Yahoo Finance; price may differ from Exness."
+        "5M CHoCH/MSS, OB/FVG retest and closed confirmation candle confirmed.\n"
+        "Manual trading only. Check Exness price before entry.\n"
+        "Yahoo Finance data may differ from Exness."
     )
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     CHAT_IDS.add(update.effective_chat.id)
-
     await update.message.reply_text(
         "Welcome to the Forex ICT Signal Bot.\n\n"
         "Pairs: EUR/USD and GBP/JPY only\n"
@@ -637,8 +556,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Risk plan: 1% | Risk/Reward: 1:2\n"
         "Trading hours: 02:00–23:00 Qatar time\n"
         "Daily report: 23:30 Qatar time\n\n"
-        "Commands:\n"
-        "/signal — check for a confirmed ICT setup\n"
+        "Commands:\n/signal — check for a confirmed ICT setup\n"
         "/start — register this chat for reports\n\n"
         "Signals only; the bot does not place trades."
     )
@@ -647,7 +565,6 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     CHAT_IDS.add(chat_id)
-
     if not is_trading_time():
         await update.message.reply_text(
             "Trading time is closed. Qatar hours: 02:00–23:00."
@@ -657,49 +574,39 @@ async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Checking EUR/USD and GBP/JPY 1H/5M ICT setups..."
     )
-
     sent = 0
-
     for pair, symbol in SYMBOLS.items():
         try:
             blocked, reason = is_news_blocked(pair)
             if blocked:
                 logger.info("%s blocked: %s", pair, reason)
                 continue
-
-            signal, message = await asyncio.to_thread(
-                get_signal, pair, symbol
-            )
-
+            signal, reason = await asyncio.to_thread(get_signal, pair, symbol)
             if not signal:
-                logger.info("%s: %s", pair, message)
+                logger.info("%s: %s", pair, reason)
                 continue
-
             key = signal["signal_key"]
             if LAST_SIGNALS.get(pair) == key:
                 continue
-
             record_signal(signal)
             LAST_SIGNALS[pair] = key
             await update.message.reply_text(format_signal(signal))
             sent += 1
-
         except Exception:
             logger.exception("Signal check failed for %s", pair)
 
     if sent == 0:
         await update.message.reply_text(
             "No confirmed ICT setup right now.\n"
-            "The bot waits for 1H Support/Resistance, 5M liquidity sweep, "
-            "CHoCH/MSS, OB or FVG retest, and a completed confirmation candle."
+            "Waiting for 1H S/R, 5M liquidity sweep, CHoCH/MSS, "
+            "OB or FVG retest, and a separate completed confirmation candle."
         )
 
 
-# ------------------------- BACKGROUND -----------------------
+# ------------------------- BACKGROUND TASKS -----------------
 
 async def background_tasks(application: Application):
     global LAST_REPORT_DATE
-
     while True:
         try:
             await asyncio.to_thread(update_trade_results)
@@ -713,41 +620,27 @@ async def background_tasks(application: Application):
                     if blocked:
                         logger.info("%s blocked: %s", pair, reason)
                         continue
-
-                    signal, message = await asyncio.to_thread(
-                        get_signal, pair, symbol
-                    )
-
+                    signal, reason = await asyncio.to_thread(get_signal, pair, symbol)
                     if not signal:
-                        logger.info("%s: %s", pair, message)
+                        logger.info("%s: %s", pair, reason)
                         continue
-
                     key = signal["signal_key"]
                     if LAST_SIGNALS.get(pair) == key:
                         continue
-
                     record_signal(signal)
                     LAST_SIGNALS[pair] = key
-
                     for chat_id in list(CHAT_IDS):
                         try:
                             await application.bot.send_message(
-                                chat_id=chat_id,
-                                text=format_signal(signal),
+                                chat_id=chat_id, text=format_signal(signal)
                             )
                         except Exception:
-                            logger.exception(
-                                "Could not send signal to %s", chat_id
-                            )
-
+                            logger.exception("Could not send signal to %s", chat_id)
                 except Exception:
-                    logger.exception(
-                        "Automatic signal check failed for %s", pair
-                    )
+                    logger.exception("Automatic signal check failed for %s", pair)
 
         now = datetime.now(QATAR)
         today = now.date()
-
         if (
             now.hour == DAILY_REPORT_HOUR
             and now.minute >= DAILY_REPORT_MINUTE
@@ -755,20 +648,12 @@ async def background_tasks(application: Application):
         ):
             try:
                 report = await asyncio.to_thread(make_daily_report)
-
                 for chat_id in list(CHAT_IDS):
                     try:
-                        await application.bot.send_message(
-                            chat_id=chat_id,
-                            text=report,
-                        )
+                        await application.bot.send_message(chat_id=chat_id, text=report)
                     except Exception:
-                        logger.exception(
-                            "Could not send daily report to %s", chat_id
-                        )
-
+                        logger.exception("Could not send daily report to %s", chat_id)
                 LAST_REPORT_DATE = today
-
             except Exception:
                 logger.exception("Daily report failed.")
 
@@ -781,12 +666,9 @@ async def post_init(application: Application):
 
 def main():
     request = HTTPXRequest(
-        connect_timeout=30,
-        read_timeout=30,
-        write_timeout=30,
-        pool_timeout=30,
+        connect_timeout=30, read_timeout=30,
+        write_timeout=30, pool_timeout=30,
     )
-
     application = (
         Application.builder()
         .token(TOKEN)
@@ -794,10 +676,8 @@ def main():
         .post_init(post_init)
         .build()
     )
-
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("signal", signal_command))
-
     logger.info("Forex ICT bot is starting.")
     application.run_polling(
         allowed_updates=Update.ALL_TYPES,
