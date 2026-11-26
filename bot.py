@@ -12,16 +12,18 @@ from telegram.request import HTTPXRequest
 
 # ============================================================
 # ICT + SUPPORT & RESISTANCE SIGNAL BOT
-# Timeframes: 4H for structure/levels, 15M for entries
+# Higher timeframe: 1H structure / Support & Resistance
+# Entry timeframe: 5M
 # Pairs: EUR/USD and GBP/JPY
 # Signals only. No automatic trading or order execution.
 #
 # Setup:
-# 1) Find confirmed 4H swing Support/Resistance.
-# 2) On 15M, require a liquidity sweep near that 4H level.
-# 3) Require a 15M CHoCH/MSS after the sweep.
-# 4) Require a valid 15M Order Block OR Fair Value Gap.
-# 5) Wait for a later retest and a separate closed confirmation bar.
+# 1) Find confirmed 1H swing Support/Resistance.
+# 2) On 5M, require a liquidity sweep near that 1H level.
+# 3) Require a 5M CHoCH/MSS after the sweep.
+# 4) Require a valid 5M Order Block OR Fair Value Gap.
+# 5) Wait for a later retest and a separate completed 5M
+#    confirmation candle.
 # ============================================================
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -44,11 +46,11 @@ DAILY_REPORT_HOUR = 23
 DAILY_REPORT_MINUTE = 30
 
 # Strategy tuning defaults. These are rule parameters, not guarantees.
-SR_LOOKBACK_4H = 80
+SR_LOOKBACK_1H = 80
 SWING_SIDE_BARS = 2
 SR_TOLERANCE_PERCENT = 0.15
-LIQUIDITY_LOOKBACK_15M = 20
-CHOCH_LOOKBACK_15M = 5
+LIQUIDITY_LOOKBACK_5M = 20
+CHOCH_LOOKBACK_5M = 5
 SL_BUFFER_PERCENT = 0.01
 
 DATA_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{}"
@@ -69,9 +71,9 @@ LAST_REPORT_DATE = None
 
 # ------------------------- MARKET DATA ----------------------
 
-def get_candles(symbol):
-    """Download completed 15-minute Yahoo Finance candles."""
-    params = {"range": "60d", "interval": "15m"}
+def get_candles(symbol, interval):
+    """Download completed candles for the requested Yahoo interval."""
+    params = {"range": "60d", "interval": interval}
     headers = {"User-Agent": "Mozilla/5.0"}
     response = requests.get(
         DATA_URL.format(symbol),
@@ -84,11 +86,15 @@ def get_candles(symbol):
 
     result = payload.get("chart", {}).get("result")
     if not result:
-        raise ValueError("Yahoo Finance returned no candle data.")
+        raise ValueError(f"Yahoo Finance returned no {interval} candle data.")
 
     item = result[0]
     timestamps = item.get("timestamp") or []
     quote = item.get("indicators", {}).get("quote", [{}])[0]
+
+    minutes = {"5m": 5, "60m": 60}.get(interval)
+    if minutes is None:
+        raise ValueError(f"Unsupported candle interval: {interval}")
 
     candles = []
     for i, stamp in enumerate(timestamps):
@@ -112,45 +118,23 @@ def get_candles(symbol):
     candles.sort(key=lambda x: x["time"])
     candles = [
         c for c in candles
-        if c["time"] + timedelta(minutes=15) <= datetime.now(UTC)
+        if c["time"] + timedelta(minutes=minutes) <= datetime.now(UTC)
     ]
-    if len(candles) < 100:
-        raise ValueError("Not enough completed 15-minute candles received.")
+
+    minimum = 100 if interval == "5m" else 20
+    if len(candles) < minimum:
+        raise ValueError(
+            f"Not enough completed {interval} candles received "
+            f"({len(candles)})."
+        )
     return candles
-
-
-def build_4h_candles(candles_15m):
-    """Build only fully populated UTC-aligned 4H bars."""
-    groups = {}
-    for candle in candles_15m:
-        stamp = int(candle["time"].timestamp())
-        bucket = (stamp // 14400) * 14400
-        groups.setdefault(bucket, []).append(candle)
-
-    output = []
-    for bucket in sorted(groups):
-        group = sorted(groups[bucket], key=lambda x: x["time"])
-        expected_times = [
-            datetime.fromtimestamp(bucket + i * 900, UTC)
-            for i in range(16)
-        ]
-        if [x["time"] for x in group] != expected_times:
-            continue
-        output.append({
-            "time": datetime.fromtimestamp(bucket, UTC),
-            "open": group[0]["open"],
-            "high": max(x["high"] for x in group),
-            "low": min(x["low"] for x in group),
-            "close": group[-1]["close"],
-        })
-    return output
 
 
 # ------------------------- ICT + S/R HELPERS -----------------
 
-def find_4h_support_resistance(candles_4h, direction):
-    """Find the nearest confirmed 4H swing low/high to current price."""
-    history = candles_4h[-SR_LOOKBACK_4H:]
+def find_1h_support_resistance(candles_1h, direction):
+    """Find the nearest confirmed 1H swing low/high to current price."""
+    history = candles_1h[-SR_LOOKBACK_1H:]
     if len(history) < SWING_SIDE_BARS * 2 + 3:
         return None
 
@@ -174,7 +158,6 @@ def find_4h_support_resistance(candles_4h, direction):
     if not levels:
         return None
 
-    # Prefer the closest confirmed level to current price.
     level = min(levels, key=lambda x: abs(last_price - x))
     tolerance = last_price * (SR_TOLERANCE_PERCENT / 100.0)
     if abs(last_price - level) > tolerance:
@@ -188,16 +171,14 @@ def find_4h_support_resistance(candles_4h, direction):
 
 def find_liquidity_sweep(candles, direction, level):
     """
-    Find the latest completed 15M sweep of a recent swing:
-    BUY: price runs below a recent swing low near 4H support,
-         then closes back above that swing low and near/above support.
-    SELL: price runs above a recent swing high near 4H resistance,
-          then closes back below that swing high and near/below resistance.
+    Find a completed 5M sweep of a recent local swing near the 1H level.
+    BUY: runs below a recent swing low, then closes back above it.
+    SELL: runs above a recent swing high, then closes back below it.
     """
-    start = max(2, len(candles) - LIQUIDITY_LOOKBACK_15M - 1)
+    start = max(2, len(candles) - LIQUIDITY_LOOKBACK_5M - 1)
 
     for i in range(len(candles) - 2, start - 1, -1):
-        prior = candles[max(0, i - LIQUIDITY_LOOKBACK_15M):i]
+        prior = candles[max(0, i - LIQUIDITY_LOOKBACK_5M):i]
         if len(prior) < 5:
             continue
         candle = candles[i]
@@ -221,7 +202,7 @@ def find_liquidity_sweep(candles, direction, level):
     return None, None
 
 
-def find_choch(candles, direction, sweep_index, lookback=CHOCH_LOOKBACK_15M):
+def find_choch(candles, direction, sweep_index, lookback=CHOCH_LOOKBACK_5M):
     """Find a close through opposing short-term structure after the sweep."""
     for i in range(sweep_index + 1, len(candles) - 1):
         prior = candles[max(sweep_index, i - lookback):i]
@@ -299,35 +280,34 @@ def find_entry_zone(candles, direction, sweep_index, choch_index):
     return max(choices, key=lambda z: z["time"])
 
 
-def detect_ict_setup(candles_15m, candles_4h, direction):
-    """Return a signal only after a retest and a separate closed confirmation."""
-    if len(candles_4h) < 10 or len(candles_15m) < 40:
-        return None, "Not enough completed 4H/15M candles."
+def detect_ict_setup(candles_5m, candles_1h, direction):
+    """Signal only after retest and a separate completed 5M confirmation."""
+    if len(candles_1h) < 10 or len(candles_5m) < 40:
+        return None, "Not enough completed 1H/5M candles."
 
-    sr = find_4h_support_resistance(candles_4h, direction)
+    sr = find_1h_support_resistance(candles_1h, direction)
     if sr is None:
         wanted = "Support" if direction == "BUY" else "Resistance"
-        return None, f"No nearby confirmed 4H {wanted} level."
+        return None, f"No nearby confirmed 1H {wanted} level."
 
     sweep_index, swept_level = find_liquidity_sweep(
-        candles_15m, direction, sr["level"]
+        candles_5m, direction, sr["level"]
     )
     if sweep_index is None:
-        return None, "Waiting for 15M liquidity sweep near 4H S/R."
+        return None, "Waiting for 5M liquidity sweep near 1H S/R."
 
-    choch_index = find_choch(candles_15m, direction, sweep_index)
+    choch_index = find_choch(candles_5m, direction, sweep_index)
     if choch_index is None:
-        return None, "Waiting for 15M CHoCH/MSS after liquidity sweep."
+        return None, "Waiting for 5M CHoCH/MSS after liquidity sweep."
 
-    zone = find_entry_zone(candles_15m, direction, sweep_index, choch_index)
+    zone = find_entry_zone(candles_5m, direction, sweep_index, choch_index)
     if zone is None:
-        return None, "No valid 15M Order Block or FVG after CHoCH/MSS."
+        return None, "No valid 5M Order Block or FVG after CHoCH/MSS."
 
-    # The retest must be the penultimate completed bar, followed by
-    # a separate confirmation candle as the latest completed bar.
+    # Retest candle and confirmation candle must be separate completed bars.
     retest_index = None
-    for i in range(choch_index + 1, len(candles_15m) - 1):
-        candle = candles_15m[i]
+    for i in range(choch_index + 1, len(candles_5m) - 1):
+        candle = candles_5m[i]
         if candle["time"] <= zone["time"]:
             continue
         touched = (
@@ -337,11 +317,11 @@ def detect_ict_setup(candles_15m, candles_4h, direction):
         if touched:
             retest_index = i
 
-    if retest_index is None or retest_index != len(candles_15m) - 2:
+    if retest_index is None or retest_index != len(candles_5m) - 2:
         return None, "Waiting for OB/FVG retest, then a separate confirmation candle."
 
-    retest = candles_15m[retest_index]
-    confirmation = candles_15m[-1]
+    retest = candles_5m[retest_index]
+    confirmation = candles_5m[-1]
 
     if direction == "BUY":
         confirmed = (
@@ -357,10 +337,10 @@ def detect_ict_setup(candles_15m, candles_4h, direction):
         )
 
     if not confirmed:
-        return None, "Retest seen; waiting for a closed 15M confirmation candle."
+        return None, "Retest seen; waiting for a completed 5M confirmation candle."
 
     entry = confirmation["close"]
-    recent = candles_15m[max(0, len(candles_15m) - 5):]
+    recent = candles_5m[max(0, len(candles_5m) - 5):]
     buffer = entry * (SL_BUFFER_PERCENT / 100.0)
 
     if direction == "BUY":
@@ -428,7 +408,7 @@ def get_high_impact_events():
 
 
 def is_news_blocked(pair):
-    # JPY is intentionally excluded, matching the requested news-filter setup.
+    # JPY is intentionally excluded, matching the configured news filter.
     currencies = {
         "EUR/USD": {"EUR", "USD"},
         "GBP/JPY": {"GBP"},
@@ -474,14 +454,15 @@ def is_news_blocked(pair):
 # ------------------------- SIGNAL ENGINE --------------------
 
 def get_signal(pair, yahoo_symbol):
-    candles_15m = get_candles(yahoo_symbol)
-    candles_4h = build_4h_candles(candles_15m)
+    # Download the two required timeframes independently.
+    candles_5m = get_candles(yahoo_symbol, "5m")
+    candles_1h = get_candles(yahoo_symbol, "60m")
 
     buy_signal, buy_reason = detect_ict_setup(
-        candles_15m, candles_4h, "BUY"
+        candles_5m, candles_1h, "BUY"
     )
     sell_signal, sell_reason = detect_ict_setup(
-        candles_15m, candles_4h, "SELL"
+        candles_5m, candles_1h, "SELL"
     )
 
     if buy_signal and sell_signal:
@@ -537,7 +518,7 @@ def update_trade_results():
             continue
 
         try:
-            candles = get_candles(symbol)
+            candles = get_candles(symbol, "5m")
             entry_time = datetime.fromisoformat(trade["signal_time"])
             if entry_time.tzinfo is None:
                 entry_time = entry_time.replace(tzinfo=UTC)
@@ -627,9 +608,9 @@ def format_signal(signal):
     return (
         f"📈 ICT SIGNAL — {signal['pair']}\n\n"
         f"Direction: {signal['direction']}\n"
-        "Strategy: 4H Support/Resistance + 15M ICT confirmation\n"
-        f"4H {signal['sr_type']}: {signal['sr_level']:.{decimals}f}\n"
-        f"15M liquidity sweep: {signal['swept_level']:.{decimals}f}\n"
+        "Strategy: 1H Support/Resistance + 5M ICT confirmation\n"
+        f"1H {signal['sr_type']}: {signal['sr_level']:.{decimals}f}\n"
+        f"5M liquidity sweep: {signal['swept_level']:.{decimals}f}\n"
         f"Entry zone: {signal['zone_type']}\n"
         f"Zone: {signal['zone_low']:.{decimals}f} – "
         f"{signal['zone_high']:.{decimals}f}\n\n"
@@ -637,7 +618,7 @@ def format_signal(signal):
         f"Stop Loss: {signal['stop_loss']:.{decimals}f}\n"
         f"Take Profit: {signal['take_profit']:.{decimals}f}\n\n"
         f"Risk plan: {RISK_PERCENT:.1f}% | RR 1:{REWARD_RISK:.0f}\n"
-        "15M CHoCH/MSS, zone retest and closed confirmation candle confirmed.\n"
+        "5M CHoCH/MSS, zone retest and completed confirmation candle confirmed.\n"
         "Manual trading only. Check the price on Exness before entry.\n"
         "Data source: Yahoo Finance; price may differ from Exness."
     )
@@ -649,10 +630,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Welcome to the Forex ICT Signal Bot.\n\n"
         "Pairs: EUR/USD and GBP/JPY only\n"
-        "Higher timeframe: 4H Support & Resistance\n"
-        "Entry timeframe: 15M\n"
+        "Higher timeframe: 1H Support & Resistance\n"
+        "Entry timeframe: 5M\n"
         "Setup: Liquidity sweep + CHoCH/MSS\n"
-        "Entry: Order Block OR FVG retest + closed confirmation candle\n"
+        "Entry: Order Block OR FVG retest + completed confirmation candle\n"
         "Risk plan: 1% | Risk/Reward: 1:2\n"
         "Trading hours: 02:00–23:00 Qatar time\n"
         "Daily report: 23:30 Qatar time\n\n"
@@ -674,7 +655,7 @@ async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await update.message.reply_text(
-        "Checking EUR/USD and GBP/JPY ICT setups..."
+        "Checking EUR/USD and GBP/JPY 1H/5M ICT setups..."
     )
 
     sent = 0
@@ -709,8 +690,8 @@ async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if sent == 0:
         await update.message.reply_text(
             "No confirmed ICT setup right now.\n"
-            "The bot waits for 4H Support/Resistance, 15M liquidity sweep, "
-            "CHoCH/MSS, OB or FVG retest, and a closed confirmation candle."
+            "The bot waits for 1H Support/Resistance, 5M liquidity sweep, "
+            "CHoCH/MSS, OB or FVG retest, and a completed confirmation candle."
         )
 
 
