@@ -48,9 +48,9 @@ DAILY_REPORT_MINUTE = 30
 # Strategy tuning defaults. These are rule parameters, not guarantees.
 SR_LOOKBACK_1H = 80
 SWING_SIDE_BARS = 2
-SR_TOLERANCE_PERCENT = 0.15
-LIQUIDITY_LOOKBACK_5M = 20
-CHOCH_LOOKBACK_5M = 5
+SR_TOLERANCE_PERCENT = 0.20
+LIQUIDITY_LOOKBACK_5M = 25
+CHOCH_LOOKBACK_5M = 6
 SL_BUFFER_PERCENT = 0.01
 
 DATA_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{}"
