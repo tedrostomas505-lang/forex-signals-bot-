@@ -142,7 +142,6 @@ def find_1h_levels(candles_1h, direction):
             and is_correct_side
             and abs(current_price - level) <= max_distance
         ):
-            # Merge almost identical swing levels.
             if not any(
                 abs(existing["level"] - level)
                 <= current_price * 0.00015
@@ -157,11 +156,7 @@ def find_1h_levels(candles_1h, direction):
 # ------------------------- 5M ICT HELPERS -------------------
 
 def find_liquidity_sweep(candles, direction, levels):
-    """
-    Match a recent completed 5M liquidity sweep to ANY nearby 1H level.
-    This fixes the previous logic, which selected one 1H level first
-    and could miss a valid sweep at another nearby swing level.
-    """
+    """Match a recent completed 5M liquidity sweep to any nearby 1H level."""
     if not levels:
         return None, None, None
 
@@ -187,10 +182,7 @@ def find_liquidity_sweep(candles, direction, levels):
         if not swept:
             continue
 
-        matching_sr = min(
-            levels,
-            key=lambda x: abs(sweep_price - x["level"]),
-        )
+        matching_sr = min(levels, key=lambda x: abs(sweep_price - x["level"]))
         if abs(sweep_price - matching_sr["level"]) <= tolerance:
             return i, swept_level, matching_sr
 
@@ -444,49 +436,88 @@ def save_trades(trades):
 def record_signal(signal):
     trades = load_trades()
     trades.append({
-        **signal, "status": "OPEN", "result_r": None,
+        **signal,
+        "status": "OPEN",
+        "result_r": None,
         "created_at": datetime.now(UTC).isoformat(),
     })
     save_trades(trades)
 
 
 def update_trade_results():
+    """
+    Check every OPEN signal against completed Yahoo 5M candles.
+    Return only trades newly changed to WIN/LOSS so Telegram can notify
+    each result once. If both SL and TP are inside one candle, count LOSS
+    conservatively because candle data does not reveal which was hit first.
+    """
     trades = load_trades()
+    newly_closed = []
     changed = False
+
     for trade in trades:
         if trade.get("status") != "OPEN":
             continue
+
         symbol = SYMBOLS.get(trade.get("pair"))
         if not symbol:
             continue
+
         try:
             candles = get_candles(symbol, "5m")
             entry_time = datetime.fromisoformat(trade["signal_time"])
             if entry_time.tzinfo is None:
                 entry_time = entry_time.replace(tzinfo=UTC)
+
             later = [c for c in candles if c["time"] > entry_time]
             direction = trade["direction"]
-            sl, tp = float(trade["stop_loss"]), float(trade["take_profit"])
+            sl = float(trade["stop_loss"])
+            tp = float(trade["take_profit"])
+
             for candle in later:
                 if direction == "BUY":
-                    hit_sl, hit_tp = candle["low"] <= sl, candle["high"] >= tp
+                    hit_sl = candle["low"] <= sl
+                    hit_tp = candle["high"] >= tp
                 else:
-                    hit_sl, hit_tp = candle["high"] >= sl, candle["low"] <= tp
-                # Conservative handling if both are hit in one candle.
+                    hit_sl = candle["high"] >= sl
+                    hit_tp = candle["low"] <= tp
+
+                # Conservative handling if both are hit in one 5M candle.
                 if hit_sl:
-                    trade.update(status="LOSS", result_r=-1,
-                                 closed_at=candle["time"].isoformat())
+                    trade.update(
+                        status="LOSS",
+                        result_r=-1,
+                        closed_at=candle["time"].isoformat(),
+                        close_reason="Stop Loss hit",
+                        close_price=sl,
+                    )
+                    newly_closed.append(dict(trade))
                     changed = True
                     break
+
                 if hit_tp:
-                    trade.update(status="WIN", result_r=REWARD_RISK,
-                                 closed_at=candle["time"].isoformat())
+                    trade.update(
+                        status="WIN",
+                        result_r=REWARD_RISK,
+                        closed_at=candle["time"].isoformat(),
+                        close_reason="Take Profit hit",
+                        close_price=tp,
+                    )
+                    newly_closed.append(dict(trade))
                     changed = True
                     break
+
         except Exception as exc:
-            logger.warning("Could not update trade %s: %s", trade.get("pair"), exc)
+            logger.warning(
+                "Could not update trade %s: %s",
+                trade.get("pair"),
+                exc,
+            )
+
     if changed:
         save_trades(trades)
+
+    return newly_closed
 
 
 def make_daily_report():
@@ -544,6 +575,46 @@ def format_signal(signal):
     )
 
 
+def format_trade_result(trade):
+    decimals = 3 if trade.get("pair") == "GBP/JPY" else 5
+    is_win = trade.get("status") == "WIN"
+    heading = "🟢 TRADE RESULT — WIN" if is_win else "🔴 TRADE RESULT — LOSS"
+    result_r = float(trade.get("result_r") or 0)
+    closed_at = trade.get("closed_at")
+    try:
+        closed_local = datetime.fromisoformat(closed_at).astimezone(QATAR)
+        closed_text = closed_local.strftime("%Y-%m-%d %H:%M Qatar time")
+    except (TypeError, ValueError):
+        closed_text = "Time unavailable"
+
+    return (
+        f"{heading}\n\n"
+        f"Pair: {trade.get('pair', 'Unknown')}\n"
+        f"Direction: {trade.get('direction', 'Unknown')}\n"
+        f"Entry: {float(trade['entry']):.{decimals}f}\n"
+        f"Exit level: {float(trade.get('close_price', 0)):.{decimals}f}\n"
+        f"Result: {result_r:+.1f}R "
+        f"(paper estimate {result_r * RISK_PERCENT:+.1f}%)\n"
+        f"Reason: {trade.get('close_reason', 'TP/SL reached')}\n"
+        f"Closed: {closed_text}\n\n"
+        "Journal estimate from Yahoo Finance 5M candles; "
+        "not verified broker P/L. Check Exness history for actual result."
+    )
+
+
+async def send_closed_trade_notifications(application: Application, closed_trades):
+    """Send one result message for each newly closed signal to registered chats."""
+    for trade in closed_trades:
+        message = format_trade_result(trade)
+        for chat_id in list(CHAT_IDS):
+            try:
+                await application.bot.send_message(chat_id=chat_id, text=message)
+            except Exception:
+                logger.exception(
+                    "Could not send trade result to chat %s", chat_id
+                )
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     CHAT_IDS.add(update.effective_chat.id)
     await update.message.reply_text(
@@ -556,8 +627,11 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Risk plan: 1% | Risk/Reward: 1:2\n"
         "Trading hours: 02:00–23:00 Qatar time\n"
         "Daily report: 23:30 Qatar time\n\n"
-        "Commands:\n/signal — check for a confirmed ICT setup\n"
+        "Commands:\n"
+        "/signal — check for a confirmed ICT setup\n"
         "/start — register this chat for reports\n\n"
+        "Trade result notifications: WIN when TP is reached; "
+        "LOSS when SL is reached.\n"
         "Signals only; the bot does not place trades."
     )
 
@@ -607,11 +681,14 @@ async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def background_tasks(application: Application):
     global LAST_REPORT_DATE
+
     while True:
         try:
-            await asyncio.to_thread(update_trade_results)
+            closed_trades = await asyncio.to_thread(update_trade_results)
+            if closed_trades:
+                await send_closed_trade_notifications(application, closed_trades)
         except Exception:
-            logger.exception("Trade update task failed.")
+            logger.exception("Trade update/notification task failed.")
 
         if is_trading_time():
             for pair, symbol in SYMBOLS.items():
@@ -632,7 +709,8 @@ async def background_tasks(application: Application):
                     for chat_id in list(CHAT_IDS):
                         try:
                             await application.bot.send_message(
-                                chat_id=chat_id, text=format_signal(signal)
+                                chat_id=chat_id,
+                                text=format_signal(signal),
                             )
                         except Exception:
                             logger.exception("Could not send signal to %s", chat_id)
@@ -650,7 +728,10 @@ async def background_tasks(application: Application):
                 report = await asyncio.to_thread(make_daily_report)
                 for chat_id in list(CHAT_IDS):
                     try:
-                        await application.bot.send_message(chat_id=chat_id, text=report)
+                        await application.bot.send_message(
+                            chat_id=chat_id,
+                            text=report,
+                        )
                     except Exception:
                         logger.exception("Could not send daily report to %s", chat_id)
                 LAST_REPORT_DATE = today
@@ -666,8 +747,10 @@ async def post_init(application: Application):
 
 def main():
     request = HTTPXRequest(
-        connect_timeout=30, read_timeout=30,
-        write_timeout=30, pool_timeout=30,
+        connect_timeout=30,
+        read_timeout=30,
+        write_timeout=30,
+        pool_timeout=30,
     )
     application = (
         Application.builder()
